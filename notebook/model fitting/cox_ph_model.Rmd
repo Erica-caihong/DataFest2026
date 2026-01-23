@@ -1,0 +1,230 @@
+---
+title: "cox_ph_model"
+author: "Haochen Tan"
+date: "2026-01-22"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r lib}
+library(survival)
+library(MASS)
+```
+
+```{r pathes}
+IN_PATH <- "BreastCancerLinked/analysis_RFS_post_missing_handling.csv"
+OUT_DIR <- "BreastCancerLinked_cox"
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+PRED_CSV <- file.path(OUT_DIR, "cox_test_predictions.csv")
+COEF_CSV <- file.path(OUT_DIR, "cox_coefficients.csv")
+```
+
+```{r load}
+df <- read.csv(IN_PATH, stringsAsFactors = FALSE)
+```
+
+```{r endpoint}
+time_col   <- "RFS_MONTHS"
+status_col <- "RFS_STATUS"
+
+stopifnot(time_col %in% names(df), status_col %in% names(df))
+
+df[[time_col]] <- suppressWarnings(as.numeric(df[[time_col]]))
+
+# Parse "0:Not Recurred" / "1:Recurred" -> 0/1
+df[[status_col]] <- trimws(as.character(df[[status_col]]))
+df[[status_col]] <- suppressWarnings(as.integer(sub(":.*$", "", df[[status_col]])))
+
+# Keep usable rows for RFS
+df <- df[!is.na(df[[time_col]]) & !is.na(df[[status_col]]), ]
+stopifnot(sum(df[[status_col]] == 1) > 0)
+
+cat("\nEndpoint distribution:\n")
+print(table(df[[status_col]], useNA = "ifany"))
+cat("Usable N:", nrow(df), " Events:", sum(df[[status_col]] == 1), "\n\n")
+```
+
+```{r log transformation}
+heavy_base <- intersect(names(df), c("TMB_MAX", "TMB_NONSYNONYMOUS", "MUTATION_RECORDS", "N_MUTATED_GENES"))
+for (c in heavy_base) {
+  x <- suppressWarnings(as.numeric(df[[c]]))
+  x[x < 0] <- NA
+  df[[paste0(c, "_log1p")]] <- log1p(x)
+}
+```
+
+```{r exclude leakage}
+os_cols <- intersect(names(df), c("OS_MONTHS","OS_STATUS","VITAL_STATUS"))
+os_miss_cols <- intersect(names(df), paste0(os_cols, "__missing"))
+
+id_cols <- intersect(names(df), c("PATIENT_ID","SAMPLE_ID"))
+
+# Remove any duplicate endpoint columns that might exist in your file
+leak_cols <- grep("^(time|event)$|^RFS_|RFS_MONTHS|RFS_EVENT|RFS_STATUS|RFS_MONTHS_NUM",
+                  names(df), value = TRUE, ignore.case = TRUE)
+
+exclude <- unique(c(time_col, status_col, os_cols, os_miss_cols, id_cols, leak_cols))
+
+# Predictor candidates
+xvars_all <- setdiff(names(df), exclude)
+stopifnot(length(xvars_all) > 0)
+
+# Convert character predictors to factors (Cox will dummy-code)
+for (nm in xvars_all) {
+  if (is.character(df[[nm]])) df[[nm]] <- as.factor(df[[nm]])
+}
+
+# Make __missing columns numeric 0/1 (more stable for Cox + stepAIC)
+miss_cols <- grep("__missing$", names(df), value = TRUE)
+for (m in miss_cols) {
+  # if already numeric, keep; else coerce safely
+  if (!is.numeric(df[[m]])) df[[m]] <- as.integer(as.character(df[[m]]))
+}
+```
+
+```{r train test split}
+set.seed(2026)
+idx_tr <- sample.int(nrow(df), floor(0.8 * nrow(df)))
+train <- df[idx_tr, ]
+test  <- df[-idx_tr, ]
+
+# Align factor levels in test to training levels (prevents new-level issues)
+for (nm in xvars_all) {
+  if (is.factor(train[[nm]])) {
+    test[[nm]] <- factor(test[[nm]], levels = levels(train[[nm]]))
+  }
+}
+```
+
+```{r drop single values}
+drop_cols <- c()
+for (nm in xvars_all) {
+  if (is.factor(train[[nm]])) {
+    if (nlevels(train[[nm]]) < 2) drop_cols <- c(drop_cols, nm)
+  }
+}
+drop_cols <- unique(drop_cols)
+
+if (length(drop_cols) > 0) {
+  cat("Dropping single-level factor columns in TRAIN:\n")
+  print(drop_cols)
+  train[drop_cols] <- NULL
+  test[drop_cols]  <- NULL
+}
+
+# Recompute xvars after dropping
+exclude2 <- intersect(names(train), exclude)
+xvars <- setdiff(names(train), exclude2)
+stopifnot(length(xvars) > 0)
+```
+
+
+```{r build interaction terms}
+num_for_interaction <- c("NPI", "LYMPH_NODES_EXAMINED_POSITIVE", "CELLULARITY", "ER_IHC", "LATERALITY", "BREAST_SURGERY", "TUMOR_STAGE", "GRADE", "ER_STATUS")
+
+interaction_terms <- c()
+for (x in num_for_interaction) {
+  if (!(x %in% names(train))) next
+  base <- sub("_log1p$", "", x)
+  miss <- paste0(base, "__missing")
+  if (miss %in% names(train)) {
+    # miss * x expands to miss + x + miss:x
+    interaction_terms <- c(interaction_terms, paste0(miss, " * ", x))
+  }
+}
+
+cat("\nMissingness interaction terms included:\n")
+print(interaction_terms)
+
+# Remove variables covered by miss*x expansion to avoid duplication in the "main" list
+to_remove <- c()
+for (term in interaction_terms) {
+  parts <- strsplit(term, " \\* ")[[1]]
+  miss <- parts[1]
+  x    <- parts[2]
+  to_remove <- c(to_remove, miss, x)
+}
+to_remove <- unique(to_remove)
+
+main_terms <- setdiff(xvars, to_remove)
+
+# Full (upper) model formula: main effects + selected missingness interactions
+rhs_full <- c(main_terms, interaction_terms)
+rhs_full <- rhs_full[!is.na(rhs_full) & rhs_full != ""]
+
+fml_full_str <- paste0("Surv(", time_col, ", ", status_col, ") ~ ", paste(rhs_full, collapse = " + "))
+fml_full <- as.formula(fml_full_str)
+
+cat("\nFull Cox formula (before stepAIC):\n")
+print(fml_full)
+
+# Null model (lower) for stepwise
+fml_null <- as.formula(paste0("Surv(", time_col, ", ", status_col, ") ~ 1"))
+```
+
+```{r fit full model}
+cox_full <- coxph(fml_full, data = train, ties = "efron", x = TRUE, model = TRUE, na.action = na.omit)
+cox_null <- coxph(fml_null, data = train, ties = "efron", x = TRUE, model = TRUE, na.action = na.omit)
+
+# Stepwise AIC selection
+# direction="both": forward + backward
+cox_step <- stepAIC(
+  object = cox_full,
+  scope  = list(lower = cox_null, upper = cox_full),
+  direction = "both",
+  trace = TRUE
+)
+
+cat("\nSelected Cox model (stepAIC):\n")
+print(formula(cox_step))
+print(summary(cox_step))
+```
+
+```{r test performance}
+lp_test <- predict(cox_step, newdata = test, type = "lp")  # higher = higher hazard/risk
+cidx <- survival::concordance(Surv(test[[time_col]], test[[status_col]]) ~ lp_test)
+
+cat("\nTest C-index (Cox stepAIC):\n")
+print(cidx)
+```
+
+```{r save predictions and coefficients}
+pred_df <- data.frame(
+  row_id = rownames(test),
+  time   = test[[time_col]],
+  event  = test[[status_col]],
+  lp     = as.numeric(lp_test)
+)
+if ("PATIENT_ID" %in% names(test)) pred_df$PATIENT_ID <- test$PATIENT_ID
+if ("SAMPLE_ID"  %in% names(test)) pred_df$SAMPLE_ID  <- test$SAMPLE_ID
+write.csv(pred_df, PRED_CSV, row.names = FALSE)
+
+coef_df <- data.frame(
+  term = names(coef(cox_step)),
+  coef = as.numeric(coef(cox_step)),
+  HR   = as.numeric(exp(coef(cox_step)))
+)
+write.csv(coef_df, COEF_CSV, row.names = FALSE)
+
+cat("\nSaved:\n")
+cat(" - Predictions:", PRED_CSV, "\n")
+cat(" - Coefficients:", COEF_CSV, "\n")
+```
+
+```{r ph assumption check}
+ph <- cox.zph(cox_step)
+cat("\nPH assumption test (cox.zph) for selected model:\n")
+print(ph)
+plot(ph)  # optional
+```
+
+
+
+
+
+
+

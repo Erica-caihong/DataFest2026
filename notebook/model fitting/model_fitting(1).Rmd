@@ -1,0 +1,262 @@
+---
+title: "model_fitting"
+author: "Haochen Tan"
+date: "2026-01-20"
+output: html_document
+---
+
+```{r install packages if needed}
+# install.packages("randomForestSRC")
+# install.packages("survival")
+```
+
+```{r load the required packages}
+library(randomForestSRC)
+library(survival)
+```
+
+```{r}
+# PATHS
+IN_PATH  <- "analysis_RFS_post_missing_handling.csv"
+OUT_DIR  <- "BreastCancerLinked_rsf"
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+TUNE_CSV  <- file.path(OUT_DIR, "rsf_tuning_results.csv")
+MODEL_RDS <- file.path(OUT_DIR, "rsf_model_rfs.rds")
+PRED_CSV  <- file.path(OUT_DIR, "rsf_test_predictions.csv")
+VIMP_CSV  <- file.path(OUT_DIR, "rsf_variable_importance.csv")
+```
+
+```{r}
+# LOAD DATA
+df <- read.csv(IN_PATH, stringsAsFactors = FALSE)
+```
+
+```{r}
+# DEFINE ENDPOINT (RFS)
+time_col   <- "RFS_MONTHS"
+status_col <- "RFS_STATUS"
+
+if (!(time_col %in% names(df))) stop(paste("Missing column:", time_col))
+if (!(status_col %in% names(df))) stop(paste("Missing column:", status_col))
+
+# time -> numeric
+df[[time_col]] <- suppressWarnings(as.numeric(df[[time_col]]))
+
+# status -> 0/1 from "0:Not Recurred" / "1:Recurred" (or "0"/"1")
+df[[status_col]] <- trimws(as.character(df[[status_col]]))
+df[[status_col]] <- suppressWarnings(as.integer(sub(":.*$", "", df[[status_col]])))
+
+# keep only usable rows
+df <- df[!is.na(df[[time_col]]) & !is.na(df[[status_col]]), ]
+
+cat("\nEndpoint check:\n")
+print(table(df[[status_col]], useNA = "ifany"))
+cat("Events (status==1):", sum(df[[status_col]] == 1), "\n")
+cat("Usable rows:", nrow(df), "\n\n")
+
+if (sum(df[[status_col]] == 1) == 0) {
+  stop("No events found after parsing status. Check RFS_STATUS encoding.")
+}
+```
+
+```{r}
+# ---- Heavy-tailed numeric transforms (do before splitting) ----
+heavy_cols <- intersect(names(df), c("TMB_MAX", "TMB_NONSYNONYMOUS", "MUTATION_RECORDS", "N_MUTATED_GENES"))
+
+for (c in heavy_cols) {
+  x <- suppressWarnings(as.numeric(df[[c]]))
+  x[x < 0] <- NA
+  df[[paste0(c, "_log1p")]] <- log1p(x)
+}
+```
+
+```{r}
+# BUILD PREDICTOR SET
+#    - exclude endpoint columns
+#    - exclude OS-related outcomes (can remain missing)
+#    - exclude obvious IDs if present
+os_cols <- intersect(names(df), c("OS_MONTHS","OS_STATUS","VITAL_STATUS"))
+id_cols <- intersect(names(df), c("PATIENT_ID","SAMPLE_ID"))
+
+# Exclude any duplicate endpoint columns that might exist in your file
+leak_cols <- grep("^(time|event)$|^RFS_|RFS_MONTHS|RFS_EVENT|RFS_STATUS|RFS_MONTHS_NUM",
+                  names(df), value = TRUE, ignore.case = TRUE)
+
+exclude <- unique(c(time_col, status_col, os_cols, id_cols, leak_cols))
+
+xvars <- setdiff(names(df), exclude)
+stopifnot(length(xvars) > 0)
+
+# Convert character predictors to factors
+for (nm in xvars) {
+  if (is.character(df[[nm]])) df[[nm]] <- as.factor(df[[nm]])
+}
+```
+
+```{r}
+# 4) TRAIN/TEST SPLIT
+# ---- Ensure missing-indicator columns are factors (recommended for trees) ----
+miss_cols <- grep("__missing$", names(df), value = TRUE)
+for (m in miss_cols) df[[m]] <- as.factor(df[[m]])
+
+# ---- Train/test split (if you haven't done it yet) ----
+set.seed(2026)
+idx_tr <- sample.int(nrow(df), floor(0.8 * nrow(df)))
+train <- df[idx_tr, ]
+test  <- df[-idx_tr, ]
+
+# Formula
+fml <- as.formula(
+  paste0("Surv(", time_col, ", ", status_col, ") ~ ", paste(xvars, collapse = " + "))
+)
+```
+
+```{r}
+# -----------------------------
+# 5) TUNE (OOB error) on TRAIN ONLY
+#    - Use fit$err.rate (requested OOB error); smaller is better
+#    - Define oob_cindex = 1 - oob_error
+# -----------------------------
+p <- length(all.vars(fml)) - 2  # rough; ok for setting defaults
+mtry_default <- max(1, floor(sqrt(p)))
+
+grid <- expand.grid(
+  ntree    = 1000,                    # keep fixed for tuning; refit later with 2000+
+  nodesize = c(5, 10, 15, 20, 25),
+  mtry     = unique(pmax(1, c(mtry_default-2, mtry_default, mtry_default+2, 6, 8, 12))),
+  nsplit   = c(1, 10),
+  samptype = c("swor", "swr"),        # without replacement vs bootstrap
+  sampsize_frac = c(0.50, 0.63, 0.80),# 0.63 ~ bootstrap expected unique fraction
+  stringsAsFactors = FALSE
+)
+
+tune_res <- vector("list", nrow(grid))
+
+set.seed(2026)
+for (i in 1:nrow(grid)) {
+
+  sampsize_i <- floor(grid$sampsize_frac[i] * nrow(train))
+
+  fit_i <- rfsrc(
+    formula    = fml,
+    data       = train,
+    ntree      = grid$ntree[i],
+    nodesize   = grid$nodesize[i],
+    mtry       = grid$mtry[i],
+    nsplit     = grid$nsplit[i],
+    samptype   = grid$samptype[i],
+    sampsize   = sampsize_i,
+    na.action  = "na.impute",
+    importance = "none",
+    use.uno    = FALSE
+  )
+
+  oob_err <- tail(fit_i$err.rate, 1)
+
+  tune_res[[i]] <- data.frame(
+    ntree        = grid$ntree[i],
+    nodesize     = grid$nodesize[i],
+    mtry         = grid$mtry[i],
+    nsplit       = grid$nsplit[i],
+    samptype     = grid$samptype[i],
+    sampsize     = sampsize_i,
+    sampsize_frac= grid$sampsize_frac[i],
+    oob_error    = oob_err,
+    oob_cindex   = 1 - oob_err
+  )
+
+  cat(sprintf(
+    "Grid %d/%d | nodesize=%d mtry=%d nsplit=%d samptype=%s sampsize=%.2f | OOB err=%.4f | OOB C=%.4f\n",
+    i, nrow(grid),
+    grid$nodesize[i], grid$mtry[i], grid$nsplit[i],
+    grid$samptype[i], grid$sampsize_frac[i],
+    oob_err, 1 - oob_err
+  ))
+}
+
+tune_tbl <- do.call(rbind, tune_res)
+tune_tbl <- tune_tbl[order(tune_tbl$oob_error), ]  # minimize error
+write.csv(tune_tbl, TUNE_CSV, row.names = FALSE)
+
+cat("\nTop 10 tuning results (best OOB first):\n")
+print(head(tune_tbl, 10))
+
+best <- tune_tbl[1, ]
+cat("\nBest params selected:\n")
+print(best)
+```
+
+```{r}
+# REFIT FINAL MODEL ON TRAIN (increase ntree for stability)
+best_nodesize <- 10
+best_mtry     <- 12
+best_nsplit   <- 10
+best_samptype <- "swor"
+best_sampsize <- 1011 
+
+fit <- rfsrc(
+  formula    = fml,
+  data       = train,
+  ntree      = 3000,
+  nodesize   = best_nodesize,
+  mtry       = best_mtry,
+  nsplit     = best_nsplit,
+  samptype   = best_samptype,
+  sampsize   = best_sampsize,
+  na.action  = "na.impute",
+  importance = TRUE,
+  use.uno    = FALSE
+)
+
+saveRDS(fit, MODEL_RDS)
+cat("\nSaved tuned model to:", MODEL_RDS, "\n")
+```
+
+```{r}
+pred <- predict(fit, newdata = test)
+score <- as.numeric(pred$predicted)  # higher = better survival (in your run)
+risk  <- -score                      # higher = higher risk
+
+cidx <- survival::concordance(Surv(test[[time_col]], test[[status_col]]) ~ risk)
+
+cat("\nTest C-index (Harrell, using risk = -pred$predicted):\n")
+print(cidx)
+
+pred_df <- data.frame(
+  row_id = rownames(test),
+  time   = test[[time_col]],
+  event  = test[[status_col]],
+  score  = as.numeric(pred$predicted),
+  risk   = risk
+)
+
+if ("PATIENT_ID" %in% names(test)) pred_df$PATIENT_ID <- test$PATIENT_ID
+if ("SAMPLE_ID"  %in% names(test)) pred_df$SAMPLE_ID  <- test$SAMPLE_ID
+
+write.csv(pred_df, PRED_CSV, row.names = FALSE)
+cat("\nSaved predictions to:", PRED_CSV, "\n")
+```
+
+```{r}
+vimp <- sort(fit$importance, decreasing = TRUE)
+vimp_df <- data.frame(variable = names(vimp), importance = as.numeric(vimp))
+write.csv(vimp_df, VIMP_CSV, row.names = FALSE)
+
+cat("\nTop 20 VIMP (tuned model):\n")
+print(head(vimp, 20))
+
+cat("\nDone. Outputs:\n",
+    "- Tuning table:", TUNE_CSV, "\n",
+    "- Tuned model :", MODEL_RDS, "\n",
+    "- Predictions:", PRED_CSV, "\n",
+    "- VIMP       :", VIMP_CSV, "\n")
+```
+
+
+
+
+
+
+
+
