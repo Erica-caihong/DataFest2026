@@ -4,9 +4,6 @@ This repository contains code, data processing workflows, and results for a
 survival analysis project that predicts breast cancer recurrence using
 Random Survival Forests (RSF) on TCGA breast cancer clinical data.
 
-The project compares RSF with Cox proportional hazards and standard random
-forest models under a heavily right-censored setting.
-
 ## Authors
 - Qianyi Wang  
 - Haochen Tan  
@@ -22,10 +19,6 @@ Breast cancer recurrence risk is heterogeneous across patients and evolves
 over time, making long-term follow-up costly and logistically challenging.
 Estimating patient-specific recurrence-free probabilities can provide
 valuable information for clinical decision-making and follow-up planning.
-
-Survival prediction in this setting must explicitly account for right
-censoring and complex, potentially nonlinear relationships between patient
-characteristics and recurrence risk.
 
 ---
 
