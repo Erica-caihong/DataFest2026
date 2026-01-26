@@ -9,7 +9,6 @@ Random Survival Forests (RSF) on TCGA breast cancer clinical data.
 - Haochen Tan  
 - Zhiqian He  
 
-Advisor: Anarina Murillo  
 January 2026
 
 ---
