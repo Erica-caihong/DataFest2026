@@ -1,0 +1,445 @@
+---
+title: "model_fitting"
+author: "Haochen Tan"
+date: "2026-01-20"
+output: html_document
+---
+
+```{r install packages if needed}
+# install.packages("randomForestSRC")
+# install.packages("survival")
+```
+
+```{r load the required packages}
+library(randomForestSRC)
+library(survival)
+library(prodlim)
+library(pec)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+```
+
+```{r}
+# PATHS
+IN_PATH  <- "BreastCancerLinked/analysis_RFS_post_missing_handling.csv"
+OUT_DIR  <- "BreastCancerLinked_rsf"
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+TUNE_CSV  <- file.path(OUT_DIR, "rsf_tuning_results.csv")
+MODEL_RDS <- file.path(OUT_DIR, "rsf_model_rfs.rds")
+PRED_CSV  <- file.path(OUT_DIR, "rsf_test_predictions.csv")
+VIMP_CSV  <- file.path(OUT_DIR, "rsf_variable_importance.csv")
+```
+
+```{r}
+# LOAD DATA
+df <- read.csv(IN_PATH, stringsAsFactors = FALSE)
+```
+
+```{r}
+# DEFINE ENDPOINT (RFS)
+time_col   <- "RFS_MONTHS"
+status_col <- "RFS_STATUS"
+
+if (!(time_col %in% names(df))) stop(paste("Missing column:", time_col))
+if (!(status_col %in% names(df))) stop(paste("Missing column:", status_col))
+
+# time -> numeric
+df[[time_col]] <- suppressWarnings(as.numeric(df[[time_col]]))
+
+# status -> 0/1 from "0:Not Recurred" / "1:Recurred" (or "0"/"1")
+df[[status_col]] <- trimws(as.character(df[[status_col]]))
+df[[status_col]] <- suppressWarnings(as.integer(sub(":.*$", "", df[[status_col]])))
+
+# keep only usable rows
+df <- df[!is.na(df[[time_col]]) & !is.na(df[[status_col]]), ]
+
+cat("\nEndpoint check:\n")
+print(table(df[[status_col]], useNA = "ifany"))
+cat("Events (status==1):", sum(df[[status_col]] == 1), "\n")
+cat("Usable rows:", nrow(df), "\n\n")
+
+if (sum(df[[status_col]] == 1) == 0) {
+  stop("No events found after parsing status. Check RFS_STATUS encoding.")
+}
+```
+
+```{r}
+# Heavy-tailed numeric transforms
+heavy_cols <- intersect(names(df), c("TMB_MAX", "TMB_NONSYNONYMOUS", "MUTATION_RECORDS", "N_MUTATED_GENES"))
+
+for (c in heavy_cols) {
+  x <- suppressWarnings(as.numeric(df[[c]]))
+  x[x < 0] <- NA
+  df[[paste0(c, "_log1p")]] <- log1p(x)
+}
+```
+
+```{r}
+# BUILD PREDICTOR SET
+#    - exclude endpoint columns
+#    - exclude OS-related outcomes (can remain missing)
+#    - exclude obvious IDs if present
+os_cols <- intersect(names(df), c("OS_MONTHS","OS_STATUS","VITAL_STATUS"))
+os_miss_cols <- grep("^OS_(MONTHS|STATUS)__missing$|^VITAL_STATUS__missing$",
+                     names(df), value = TRUE, ignore.case = TRUE)
+id_cols <- intersect(names(df), c("PATIENT_ID","SAMPLE_ID"))
+
+# Exclude any duplicate endpoint columns that might exist in your file
+leak_cols <- grep("^(time|event)$|^RFS_|RFS_MONTHS|RFS_EVENT|RFS_STATUS|RFS_MONTHS_NUM",
+                  names(df), value = TRUE, ignore.case = TRUE)
+
+exclude <- unique(c(time_col, status_col, os_cols, id_cols, leak_cols))
+exclude <- unique(c(exclude, os_miss_cols))
+
+xvars <- setdiff(names(df), exclude)
+stopifnot(length(xvars) > 0)
+
+# Convert character predictors to factors
+for (nm in xvars) {
+  if (is.character(df[[nm]])) df[[nm]] <- as.factor(df[[nm]])
+}
+```
+
+```{r}
+# TRAIN/TEST SPLIT
+# Ensure missing-indicator columns are factors
+miss_cols <- grep("__missing$", names(df), value = TRUE)
+for (m in miss_cols) df[[m]] <- as.factor(df[[m]])
+
+# Train/test split
+set.seed(2026)
+idx_tr <- sample.int(nrow(df), floor(0.8 * nrow(df)))
+train <- df[idx_tr, ]
+test  <- df[-idx_tr, ]
+
+# Formula
+fml <- as.formula(
+  paste0("Surv(", time_col, ", ", status_col, ") ~ ", paste(xvars, collapse = " + "))
+)
+```
+
+```{r}
+# TUNE (OOB error) on TRAIN ONLY
+#    - Use fit$err.rate (requested OOB error); smaller is better
+#    - Define oob_cindex = 1 - oob_error
+
+p <- length(all.vars(fml)) - 2  # rough; ok for setting defaults
+mtry_default <- max(1, floor(sqrt(p)))
+
+grid <- expand.grid(
+  ntree    = 1000,                    # keep fixed for tuning; refit later with 2000+
+  nodesize = c(5, 10, 15, 20, 25),
+  mtry     = unique(pmax(1, c(mtry_default-2, mtry_default, mtry_default+2, 6, 8, 12))),
+  nsplit   = c(1, 10),
+  samptype = c("swor", "swr"),        # without replacement vs bootstrap
+  sampsize_frac = c(0.50, 0.63, 0.80),# 0.63 ~ bootstrap expected unique fraction
+  stringsAsFactors = FALSE
+)
+
+tune_res <- vector("list", nrow(grid))
+
+set.seed(2026)
+for (i in 1:nrow(grid)) {
+
+  sampsize_i <- floor(grid$sampsize_frac[i] * nrow(train))
+
+  fit_i <- rfsrc(
+    formula    = fml,
+    data       = train,
+    ntree      = grid$ntree[i],
+    nodesize   = grid$nodesize[i],
+    mtry       = grid$mtry[i],
+    nsplit     = grid$nsplit[i],
+    samptype   = grid$samptype[i],
+    sampsize   = sampsize_i,
+    na.action  = "na.impute",
+    importance = "none",
+    use.uno    = FALSE
+  )
+
+  oob_err <- tail(fit_i$err.rate, 1)
+
+  tune_res[[i]] <- data.frame(
+    ntree        = grid$ntree[i],
+    nodesize     = grid$nodesize[i],
+    mtry         = grid$mtry[i],
+    nsplit       = grid$nsplit[i],
+    samptype     = grid$samptype[i],
+    sampsize     = sampsize_i,
+    sampsize_frac= grid$sampsize_frac[i],
+    oob_error    = oob_err,
+    oob_cindex   = 1 - oob_err
+  )
+
+  cat(sprintf(
+    "Grid %d/%d | nodesize=%d mtry=%d nsplit=%d samptype=%s sampsize=%.2f | OOB err=%.4f | OOB C=%.4f\n",
+    i, nrow(grid),
+    grid$nodesize[i], grid$mtry[i], grid$nsplit[i],
+    grid$samptype[i], grid$sampsize_frac[i],
+    oob_err, 1 - oob_err
+  ))
+}
+
+tune_tbl <- do.call(rbind, tune_res)
+tune_tbl <- tune_tbl[order(tune_tbl$oob_error), ]  # minimize error
+write.csv(tune_tbl, TUNE_CSV, row.names = FALSE)
+
+cat("\nTop 10 tuning results (best OOB first):\n")
+print(head(tune_tbl, 10))
+
+best <- tune_tbl[1, ]
+cat("\nBest params selected:\n")
+print(best)
+```
+
+```{r}
+# REFIT FINAL MODEL ON TRAIN (increase ntree for stability)
+best_nodesize <- 25
+best_mtry     <- 12
+best_nsplit   <- 10
+best_samptype <- "swor"
+best_sampsize <- 1011 
+
+fit <- rfsrc(
+  formula    = fml,
+  data       = train,
+  ntree      = 3000,
+  nodesize   = best_nodesize,
+  mtry       = best_mtry,
+  nsplit     = best_nsplit,
+  samptype   = best_samptype,
+  sampsize   = best_sampsize,
+  na.action  = "na.impute",
+  importance = TRUE,
+  use.uno    = FALSE
+)
+
+saveRDS(fit, MODEL_RDS)
+cat("\nSaved tuned model to:", MODEL_RDS, "\n")
+```
+
+```{r}
+# Choose evaluation time grid (avoid extreme tail with heavy censoring)
+tmin <- max(1, as.numeric(quantile(test[[time_col]], 0.05, na.rm = TRUE)))
+tmax <-      as.numeric(quantile(test[[time_col]], 0.90, na.rm = TRUE))
+times <- unique(as.numeric(round(seq(tmin, tmax, length.out = 50), 2)))
+
+cat("Eval times:", min(times), "to", max(times), "months\n")
+
+form0 <- as.formula(paste0("Surv(", time_col, ", ", status_col, ") ~ 1"))
+
+# IBS (Integrated Brier Score)
+pec_fit <- pec(
+  object      = list(RSF = fit),
+  formula     = form0,
+  data        = test,
+  times       = times,
+  cens.model  = "nonpar",   # <-- FIX: your version accepts this, not "km"
+  splitMethod = "none"
+)
+
+# Extract IBS
+# Depending on pec version, use one of these:
+ibs1 <- tryCatch(crps(pec_fit), error = function(e) NULL)
+if (!is.null(ibs1)) {
+  cat("\nIBS/CRPS table (via crps):\n")
+  print(ibs1)
+} else {
+  cat("\ncrps() not available in this pec version; trying summary().\n")
+  print(summary(pec_fit))
+}
+
+# Uno C-index
+uno_fit <- cindex(
+  object      = list(RSF = fit),
+  formula     = form0,
+  data        = test,
+  eval.times  = times,
+  cens.model  = "nonpar",   # <-- FIX here too
+  splitMethod = "none",
+  method      = "Uno"
+)
+
+cat("\nUno C-index object:\n")
+print(uno_fit)
+
+# To find the single-number Uno C-index field
+cat("\nStructure of Uno object (look for 'Cindex' or 'AppCindex'):\n")
+str(uno_fit)
+```
+
+```{r}
+pred <- predict(fit, newdata = test)
+score <- as.numeric(pred$predicted)  # higher = better survival (in your run)
+risk  <- -score                      # higher = higher risk
+
+cidx <- survival::concordance(Surv(test[[time_col]], test[[status_col]]) ~ risk)
+
+cat("\nTest C-index (Harrell, using risk = -pred$predicted):\n")
+print(cidx)
+
+pred_df <- data.frame(
+  row_id = rownames(test),
+  time   = test[[time_col]],
+  event  = test[[status_col]],
+  score  = as.numeric(pred$predicted),
+  risk   = risk
+)
+
+if ("PATIENT_ID" %in% names(test)) pred_df$PATIENT_ID <- test$PATIENT_ID
+if ("SAMPLE_ID"  %in% names(test)) pred_df$SAMPLE_ID  <- test$SAMPLE_ID
+
+write.csv(pred_df, PRED_CSV, row.names = FALSE)
+cat("\nSaved predictions to:", PRED_CSV, "\n")
+```
+
+```{r}
+# Get survival matrix and its time grid from RSF predictions
+# pred$survival: n_test x n_time
+# pred$time.interest: length n_time
+Smat <- pred$survival
+tt   <- pred$time.interest
+
+# Map your 'times' to nearest RSF prediction times
+idx <- sapply(times, function(t) which.min(abs(tt - t)))
+times_use <- tt[idx]
+S_use <- Smat[, idx, drop = FALSE]   # n_test x length(times)
+
+# IPCW weights from censoring distribution (KM on censoring)
+# Define delta = 1 if event, 0 if censored
+Tobs  <- test[[time_col]]
+delta <- test[[status_col]]
+
+# KM for censoring: treat censoring as event => I(delta==0)
+fitG <- survfit(Surv(Tobs, delta == 0) ~ 1)
+
+# helper to get Ghat(t) = P(C >= t)
+Ghat <- function(t) {
+  # survfit gives step function; summary(..., times=) returns survival at requested times
+  s <- summary(fitG, times = t, extend = TRUE)$surv
+  # guard against zeros
+  pmax(s, 1e-6)
+}
+
+# Brier score at each time with IPCW
+# Brier(t) = mean( w_i(t) * (I(T_i > t) - S_hat_i(t))^2 )
+brier_ipcw <- function(t, Shat_t) {
+  # Shat_t: vector length n_test of predicted survival at time t
+  y <- as.integer(Tobs > t)  # indicator survived beyond t
+  w <- ifelse(Tobs >= t, 1 / Ghat(t), ifelse(delta == 1, 1 / Ghat(Tobs), 0))
+  mean(w * (y - Shat_t)^2)
+}
+
+brier_vals <- numeric(length(times_use))
+for (k in seq_along(times_use)) {
+  brier_vals[k] <- brier_ipcw(times_use[k], S_use[, k])
+}
+
+# IBS = integral of Brier(t) over time, normalized by time range
+# Use simple trapezoid rule
+ibs <- sum(diff(times_use) * (head(brier_vals, -1) + tail(brier_vals, -1)) / 2) /
+  (max(times_use) - min(times_use))
+
+cat(sprintf("IBS (IPCW, test set, %.1f–%.1f months): %.4f\n",
+            min(times_use), max(times_use), ibs))
+```
+
+```{r}
+vimp <- sort(fit$importance, decreasing = TRUE)
+vimp_df <- data.frame(variable = names(vimp), importance = as.numeric(vimp))
+write.csv(vimp_df, VIMP_CSV, row.names = FALSE)
+
+cat("\nTop 20 VIMP (tuned model):\n")
+print(head(vimp, 20))
+
+cat("\nDone. Outputs:\n",
+    "- Tuning table:", TUNE_CSV, "\n",
+    "- Tuned model :", MODEL_RDS, "\n",
+    "- Predictions:", PRED_CSV, "\n",
+    "- VIMP       :", VIMP_CSV, "\n")
+```
+
+```{r}
+n_usable <- nrow(df)  # after filtering to non-missing time/status
+n_events <- sum(df[[status_col]] == 1)
+censor_rate <- 1 - n_events / n_usable
+
+cat("Usable N:", n_usable, "\n")
+cat("Events:", n_events, "\n")
+cat("Censoring proportion:", round(censor_rate, 3), "\n")
+```
+
+```{r}
+oob_pe <- tail(fit$err.rate, 1)
+oob_cindex <- 1 - oob_pe
+
+cat("OOB PE:", oob_pe, "\n")
+cat("OOB C-index:", oob_cindex, "\n")
+```
+
+```{r}
+set.seed(2026)
+
+B <- 50
+frac_outer <- 0.8
+
+imp_list <- vector("list", B)
+
+for (b in seq_len(B)) {
+  idx <- sample(seq_len(nrow(train)), size = floor(frac_outer*nrow(train)), replace = FALSE)
+  train_b <- train[idx, , drop = FALSE]
+
+  fit_b <- rfsrc(
+    fml, data = train_b,
+    ntree=3000, nodesize=25, mtry=12, nsplit=10,
+    samptype="swor", sampsize=floor(0.8*nrow(train_b)), importance="permute",
+    na.action="na.impute"
+  )
+
+  v <- vimp(fit_b, importance="permute")
+
+  imp_list[[b]] <- tibble(
+    run = b,
+    variable = names(v$importance),
+    vimp = as.numeric(v$importance)
+  )
+}
+
+imp_df <- bind_rows(imp_list)
+
+cat("runs:", dplyr::n_distinct(imp_df$run), "\n")
+cat("vars:", dplyr::n_distinct(imp_df$variable), "\n")
+cat("rows:", nrow(imp_df), "\n")
+
+# select top 20 by median(|VIMP|)
+top20 <- imp_df %>%
+  filter(is.finite(vimp)) %>%
+  group_by(variable) %>%
+  summarize(score = median(abs(vimp)), med = median(vimp), .groups="drop") %>%
+  arrange(desc(score)) %>%
+  slice_head(n=20) %>%
+  pull(variable)
+
+plot_df <- imp_df %>%
+  filter(variable %in% top20, is.finite(vimp)) %>%
+  group_by(variable) %>%
+  mutate(med = median(vimp)) %>%
+  ungroup() %>%
+  mutate(variable = reorder(variable, med))
+
+cat("top20 length:", length(top20), "\n")
+cat("plot rows:", nrow(plot_df), "\n")
+
+ggplot(plot_df, aes(x = variable, y = vimp)) +
+  geom_boxplot(outlier.alpha = 0.25) +
+  coord_flip() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  theme_bw() +
+  labs(title="Top 20 VIMP", x=NULL, y="Permutation VIMP Importance")
+```
+
+
+
+
